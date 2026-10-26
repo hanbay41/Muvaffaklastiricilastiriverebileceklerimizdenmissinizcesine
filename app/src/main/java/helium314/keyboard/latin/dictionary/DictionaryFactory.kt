@@ -98,6 +98,10 @@ object DictionaryFactory {
                 // Use KoreanDictionary for Korean locale
                 return KoreanDictionary(readOnlyBinaryDictionary)
             }
+            if (locale.language == "tr" && dictType == Dictionary.TYPE_MAIN) {
+                // add Zemberek morphology: long suffixed words, missing Turkish letters, typos
+                return TurkishMorphDictionary(readOnlyBinaryDictionary)
+            }
             return readOnlyBinaryDictionary
         }
         readOnlyBinaryDictionary.close()

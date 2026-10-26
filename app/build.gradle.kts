@@ -127,6 +127,12 @@ dependencies {
 
     // compose
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
+    // Turkish morphology: Zemberek, built by lab/build-zemberek-jar.sh, and what it needs
+    implementation(files("libs/zemberek-android.jar"))
+    implementation("com.google.guava:guava:33.4.8-android")
+    implementation("org.antlr:antlr4-runtime:4.7.2")
+    implementation("com.google.protobuf:protobuf-java:4.36.2")
     implementation(platform("androidx.compose:compose-bom:2025.11.01")) // newer requires minSdk 23
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")
