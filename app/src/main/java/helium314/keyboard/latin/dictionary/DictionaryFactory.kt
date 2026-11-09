@@ -102,6 +102,10 @@ object DictionaryFactory {
                 // add Zemberek morphology: long suffixed words, missing Turkish letters, typos
                 return TurkishMorphDictionary(readOnlyBinaryDictionary)
             }
+            if (dictType == Dictionary.TYPE_MAIN) {
+                // so Turkish auto-correction leaves words of this language alone
+                TurkishMorphDictionary.registerOtherLanguageDictionary(readOnlyBinaryDictionary)
+            }
             return readOnlyBinaryDictionary
         }
         readOnlyBinaryDictionary.close()

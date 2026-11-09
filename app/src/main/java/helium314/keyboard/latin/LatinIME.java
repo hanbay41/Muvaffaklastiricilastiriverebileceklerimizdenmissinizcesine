@@ -61,6 +61,7 @@ import helium314.keyboard.latin.settings.Settings;
 import helium314.keyboard.latin.settings.SettingsSubtype;
 import helium314.keyboard.latin.settings.SettingsValues;
 import helium314.keyboard.latin.suggestions.SuggestionStripView;
+import helium314.keyboard.latin.turkish.TurkishEngine;
 import helium314.keyboard.latin.suggestions.SuggestionStripViewAccessor;
 import helium314.keyboard.latin.touchinputconsumer.GestureConsumer;
 import helium314.keyboard.latin.utils.ColorUtilKt;
@@ -508,6 +509,8 @@ public class LatinIME extends InputMethodService implements
         mClipboardHistoryManager.onCreate();
         mHandler.onCreate();
         mReceiver.register(this);
+        // Turkish typo fixes arrive from a background search: show them when ready
+        TurkishEngine.setOnTyposReady(() -> mHandler.postUpdateSuggestionStrip(SuggestedWords.INPUT_STYLE_TYPING));
 
         StatsUtils.onCreate(mSettings.getCurrent(), mRichImm);
     }

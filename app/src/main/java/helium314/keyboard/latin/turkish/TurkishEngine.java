@@ -18,6 +18,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
 
 import helium314.keyboard.latin.utils.Log;
 import zemberek.lm.LmVocabulary;
@@ -51,7 +54,7 @@ public final class TurkishEngine {
             try {
                 final long start = SystemClock.elapsedRealtime();
                 final TurkishEngine engine = new TurkishEngine();
-                engine.suggest("gorusebileceklerimizden", Long.MAX_VALUE); // let the runtime warm up
+                engine.suggestBlocking("gorusebileceklerimizden", Long.MAX_VALUE, () -> false); // let the runtime warm up
                 final Runtime rt = Runtime.getRuntime();
                 Log.i(TAG, "loaded in " + (SystemClock.elapsedRealtime() - start) + " ms, heap used "
                         + (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024) + " MB");
@@ -77,6 +80,8 @@ public final class TurkishEngine {
     public static final class Candidate {
         public final String word;
         public final Kind kind;
+        /** a TYPO that is clear enough to replace the typed word on space */
+        public boolean autoCorrect;
 
         Candidate(String word, Kind kind) {
             this.word = word;
@@ -188,36 +193,127 @@ public final class TurkishEngine {
         return index >= 0 ? mUnigramLm.getUnigramProbability(index) : -10;
     }
 
+    // ---- suggestions: instant part on the keyboard's thread, typo search in the background
+
+    /** time the background typo search may take for one word */
+    private static final long TYPO_BUDGET_NANOS = 600_000_000L;
+    private static volatile Runnable sOnTyposReady;
+    private final ExecutorService mTypoExecutor = Executors.newSingleThreadExecutor(r -> {
+        final Thread t = new Thread(r, "TurkishEngine-typos");
+        t.setDaemon(true);
+        return t;
+    });
+    /** the word the user is typing now; searches for older words are dropped */
+    private volatile String mLatestTypoRequest;
+
     /**
-     * Candidates for a typed word, best first, at most 3.
-     * @param word lower case (Turkish rules), letters only
-     * @param deadlineNanos {@link System#nanoTime()} after which the typo search stops early
+     * Called (from a background thread) when typo results for the word being typed are ready,
+     * so the suggestion strip can be refreshed. LatinIME sets this.
      */
-    public List<Candidate> suggest(String word, long deadlineNanos) {
+    public static void setOnTyposReady(Runnable r) {
+        sOnTyposReady = r;
+    }
+
+    /**
+     * Candidates for a typed word, best first, at most 3. Returns at once: if typo fixes are
+     * still being searched, only the instant candidates (valid word, Turkish letters restored)
+     * are returned, and {@link #setOnTyposReady} fires when the full result is cached.
+     * @param word lower case (Turkish rules), letters only
+     */
+    public List<Candidate> suggest(String word) {
         final List<Candidate> cached = mCache.get(word);
         if (cached != null) return cached;
+        final List<Candidate> instant = new ArrayList<>();
+        final LinkedHashSet<String> seen = new LinkedHashSet<>();
+        addInstant(word, instant, seen);
+        if (!needsTypoSearch(word, seen)) {
+            mCache.put(word, instant);
+            return instant;
+        }
+        mLatestTypoRequest = word;
+        mTypoExecutor.execute(() -> {
+            if (!word.equals(mLatestTypoRequest)) return; // user typed on, skip
+            final long start = System.nanoTime();
+            final List<Candidate> full = suggestBlocking(word, start + TYPO_BUDGET_NANOS,
+                    () -> !word.equals(mLatestTypoRequest));
+            if (full == null) return; // cancelled
+            mCache.put(word, full);
+            Log.d(TAG, "typos for " + word + " ready in " + (System.nanoTime() - start) / 1_000_000
+                    + " ms after " + mLastChecks + " checks");
+            // Refreshing recomputes all languages' suggestions, so only do it when it matters:
+            // a fix space would apply, or something to show where there was nothing.
+            boolean worthRefresh = instant.isEmpty() && !full.isEmpty();
+            for (Candidate c : full) worthRefresh |= c.autoCorrect;
+            final Runnable listener = sOnTyposReady;
+            if (worthRefresh && listener != null && word.equals(mLatestTypoRequest)) listener.run();
+        });
+        return instant;
+    }
 
+    /** Only the instant candidates (valid word, Turkish letters restored), no typo search. */
+    public List<Candidate> suggestInstant(String word) {
+        final List<Candidate> result = new ArrayList<>();
+        addInstant(word, result, new LinkedHashSet<>());
+        return result;
+    }
+
+    /**
+     * All candidates including typo fixes, computed on the calling thread.
+     * @return null if {@code cancelled} became true during the search
+     */
+    public List<Candidate> suggestBlocking(String word, long deadlineNanos, BooleanSupplier cancelled) {
         final List<Candidate> result = new ArrayList<>();
         final LinkedHashSet<String> seen = new LinkedHashSet<>();
-        if (isValid(word)) add(result, seen, word, Kind.TYPED_VALID);
+        addInstant(word, result, seen);
+        // A typo can also produce another valid word, so look for edits whenever there is room.
+        if (needsTypoSearch(word, seen)) {
+            final boolean typedIsUnknown = seen.isEmpty();
+            final TypoResult typos = typoSearch(word, 3 - seen.size(), deadlineNanos, cancelled);
+            if (typos == null) return null;
+            for (String w : typos.words) {
+                if (seen.size() >= 3) break;
+                add(result, seen, w, Kind.TYPO);
+            }
+            if (typedIsUnknown && isClearTypo(word, typos)) result.get(0).autoCorrect = true;
+        }
+        return result.size() > 3 ? new ArrayList<>(result.subList(0, 3)) : result;
+    }
 
+    private void addInstant(String word, List<Candidate> result, LinkedHashSet<String> seen) {
+        if (isValid(word)) add(result, seen, word, Kind.TYPED_VALID);
         final List<String> forms = diacriticForms(word);
         final String guess = Deasciifier.deasciify(word);
         if (forms.contains(guess)) add(result, seen, guess, Kind.RESTORED_BEST);
         forms.sort(Comparator.comparingDouble(this::frequency).reversed());
         for (String f : forms) add(result, seen, f, Kind.RESTORED_OTHER);
+    }
 
-        // A typo can also produce another valid word, so look for edits whenever there is room.
-        if (seen.size() < 3 && word.length() >= 4) {
-            for (String w : typoSearch(word, 3 - seen.size(), deadlineNanos)) {
-                if (seen.size() >= 3) break;
-                add(result, seen, w, Kind.TYPO);
-            }
+    private static boolean needsTypoSearch(String word, LinkedHashSet<String> seen) {
+        return seen.size() < 3 && word.length() >= 4;
+    }
+
+    /** a typo fix this cheap is one slip: neighbouring key, swapped keys, or a missed or extra key */
+    private static final double MAX_CLEAR_TYPO_COST = 1.3;
+    /** from this length, one slip in an unknown word is almost surely a typo */
+    private static final int MIN_CLEAR_TYPO_LENGTH = 7;
+    /** shorter words need proof: letters that can't occur together in Turkish (guxel) */
+    private static final int MIN_SHORT_CLEAR_TYPO_LENGTH = 4;
+
+    /**
+     * Safe to replace the typed (unknown) word on space: exactly one valid word is one slip away,
+     * and the typed word is surely a typo, because it is long, or because it contains a letter
+     * sequence that occurs in no Turkish word. Only called when the typed word is neither valid
+     * nor valid with Turkish letters restored.
+     */
+    private boolean isClearTypo(String word, TypoResult typos) {
+        if (word.length() < MIN_SHORT_CLEAR_TYPO_LENGTH || typos.words.isEmpty()) return false;
+        if (word.length() < MIN_CLEAR_TYPO_LENGTH && isPlausible(word)) return false;
+        if (typos.complete < MAX_CLEAR_TYPO_COST) return false; // didn't check all one-slip edits
+        int oneSlip = 0;
+        for (String w : typos.words) {
+            if (typos.cost.get(w) <= MAX_CLEAR_TYPO_COST) oneSlip++;
         }
-        final List<Candidate> top = result.size() > 3 ? new ArrayList<>(result.subList(0, 3)) : result;
-        // a search cut short by the deadline may be incomplete, so don't remember it
-        if (System.nanoTime() < deadlineNanos) mCache.put(word, top);
-        return top;
+        return oneSlip == 1;
     }
 
     private static void add(List<Candidate> out, LinkedHashSet<String> seen, String word, Kind kind) {
@@ -245,34 +341,51 @@ public final class TurkishEngine {
      * Unlike Zemberek's own spell checker this works for any chain of suffixes.
      * Stops after a cost level once {@code wanted} words are found, or at the deadline.
      */
-    private List<String> typoSearch(String w, int wanted, long deadlineNanos) {
+    private static final class TypoResult {
+        /** best first */
+        final List<String> words = new ArrayList<>();
         final HashMap<String, Double> cost = new HashMap<>();
-        for (int i = 1; i < w.length(); i++) { // keep the first letter: it's rarely mistyped
+        /** every edit up to this cost was checked */
+        double complete;
+    }
+
+    /** @return null if {@code cancelled} became true */
+    private TypoResult typoSearch(String w, int wanted, long deadlineNanos, BooleanSupplier cancelled) {
+        final HashMap<String, Double> cost = new HashMap<>();
+        for (int i = 1; i <= w.length(); i++) { // keep the first letter: it's rarely mistyped
+            for (char r : LETTERS.toCharArray()) // missed key: any letter can be skipped
+                cost.merge(w.substring(0, i) + r + w.substring(i), 1.3, Math::min);
+            if (i == w.length()) break;
             final char c = w.charAt(i);
             final String near = NEAR.containsKey(c) ? NEAR.get(c) : "";
             for (char r : LETTERS.toCharArray()) {
                 if (r != c) cost.merge(w.substring(0, i) + r + w.substring(i + 1), near.indexOf(r) >= 0 ? 1.0 : 1.6, Math::min);
             }
-            cost.merge(w.substring(0, i) + w.substring(i + 1), 1.3, Math::min); // missed key
+            cost.merge(w.substring(0, i) + w.substring(i + 1), 1.3, Math::min); // extra key
             if (i + 1 < w.length()) // swapped keys
                 cost.merge(w.substring(0, i) + w.charAt(i + 1) + c + w.substring(i + 2), 1.2, Math::min);
-            for (char r : (near + c).toCharArray()) // extra key next to the intended one
-                cost.merge(w.substring(0, i) + r + w.substring(i), 1.3, Math::min);
         }
         final List<Map.Entry<String, Double>> edits = new ArrayList<>(cost.entrySet());
         Collections.sort(edits, Map.Entry.comparingByValue());
 
         mLastChecks = 0;
-        final List<String> found = new ArrayList<>();
-        final HashMap<String, Double> score = new HashMap<>();
+        final TypoResult result = new TypoResult();
+        final List<String> found = result.words;
+        final HashMap<String, Double> score = result.cost;
         double level = 0;
+        result.complete = Double.MAX_VALUE;
         for (Map.Entry<String, Double> e : edits) {
             if (e.getValue() > level) { // all cheaper edits are done
-                if (found.size() >= wanted) break;
+                if (found.size() >= wanted) {
+                    result.complete = level;
+                    break;
+                }
                 level = e.getValue();
             }
+            if (cancelled.getAsBoolean()) return null;
             if (System.nanoTime() > deadlineNanos) {
                 Log.d(TAG, "typo search for " + w + " stopped at cost " + level + " after " + mLastChecks + " checks");
+                result.complete = Math.nextDown(level);
                 break;
             }
             if (!isPlausible(e.getKey())) continue;
@@ -280,14 +393,18 @@ public final class TurkishEngine {
             final List<String> forms = diacriticForms(e.getKey());
             if (forms.isEmpty()) continue;
             final String guess = Deasciifier.deasciify(e.getKey());
+            // Prefer the deasciifier's reading when it is a real word (the penalty lifts a
+            // neighbouring-key edit above MAX_CLEAR_TYPO_COST). If it isn't (it misses some
+            // letters, e.g. leaves "olabilirmis" as is), no reading gets penalised.
+            final boolean guessIsValid = forms.contains(guess);
             for (String f : forms) {
-                final double c = e.getValue() + (f.equals(guess) ? 0 : 0.3); // prefer the deasciifier's reading
+                final double c = e.getValue() + (guessIsValid && !f.equals(guess) ? 0.35 : 0);
                 if (!score.containsKey(f)) found.add(f);
                 score.merge(f, c, Math::min);
             }
         }
         found.sort(Comparator.<String>comparingDouble(score::get)
                 .thenComparing(Comparator.comparingDouble(this::frequency).reversed()));
-        return found;
+        return result;
     }
 }

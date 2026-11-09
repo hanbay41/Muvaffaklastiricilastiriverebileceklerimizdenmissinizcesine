@@ -65,7 +65,8 @@ public final class ReadOnlyBinaryDictionary extends Dictionary {
     public boolean isInDictionary(final String word) {
         if (mLock.readLock().tryLock()) {
             try {
-                return mBinaryDictionary.isInDictionary(word);
+                // TurkishMorphDictionary may still ask after close(); a closed native dict would crash
+                return mBinaryDictionary.isValidDictionary() && mBinaryDictionary.isInDictionary(word);
             } finally {
                 mLock.readLock().unlock();
             }
