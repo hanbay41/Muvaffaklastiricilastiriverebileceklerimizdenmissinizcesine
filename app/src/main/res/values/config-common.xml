@@ -70,7 +70,7 @@
     <!-- Common suggestion strip configuration. -->
     <integer name="config_suggestions_count_in_strip">3</integer>
     <fraction name="config_center_suggestion_percentile">36%</fraction>
-    <integer name="config_delay_in_milliseconds_to_update_suggestions">100</integer>
+    <integer name="config_delay_in_milliseconds_to_update_suggestions">0</integer> <!-- personal build: was 100 -->
 
     <!-- Common more suggestions configuration. -->
     <dimen name="config_more_suggestions_key_horizontal_padding">12dp</dimen>

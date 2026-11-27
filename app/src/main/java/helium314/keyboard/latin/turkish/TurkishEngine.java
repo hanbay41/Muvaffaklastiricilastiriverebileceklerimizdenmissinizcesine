@@ -22,7 +22,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 
+import helium314.keyboard.latin.define.DebugFlags;
 import helium314.keyboard.latin.utils.Log;
+import zemberek.core.turkish.PrimaryPos;
+import zemberek.core.turkish.SecondaryPos;
 import zemberek.lm.LmVocabulary;
 import zemberek.lm.compression.SmoothLm;
 import zemberek.morphology.TurkishMorphology;
@@ -82,8 +85,13 @@ public final class TurkishEngine {
         public final Kind kind;
         /** a TYPO that is clear enough to replace the typed word on space */
         public boolean autoCorrect;
+        /**
+         * a RESTORED_BEST that should replace the typed word although that is valid too,
+         * because it is far more common (simdi: şimdi)
+         */
+        public boolean supersedesTyped;
 
-        Candidate(String word, Kind kind) {
+        public Candidate(String word, Kind kind) {
             this.word = word;
             this.kind = kind;
         }
@@ -97,14 +105,23 @@ public final class TurkishEngine {
     /** 4-letter sequences seen in real Turkish words, see {@link #isPlausible} */
     private final BitSet mFourGrams = new BitSet(1 << 20);
 
+    /** also accept spoken forms the user types on purpose: yapıcam, gelicem, napıyon */
+    private static final boolean USE_INFORMAL = true;
+
     private TurkishEngine() throws Exception {
         final RootLexicon lexicon = RootLexicon.getDefault();
         // a keyboard looks at single words, so the sentence-level ambiguity model is not needed
-        mMorphology = TurkishMorphology.builder(lexicon)
-                .setAmbiguityResolver((sentence, analyses) -> null).disableCache().build();
-        mDiacriticsIgnoringMorphology = TurkishMorphology.builder(lexicon)
+        final TurkishMorphology.Builder plain = TurkishMorphology.builder(lexicon)
+                .setAmbiguityResolver((sentence, analyses) -> null).disableCache();
+        final TurkishMorphology.Builder diacritics = TurkishMorphology.builder(lexicon)
                 .setAmbiguityResolver((sentence, analyses) -> null).disableCache()
-                .ignoreDiacriticsInAnalysis().build();
+                .ignoreDiacriticsInAnalysis();
+        if (USE_INFORMAL) {
+            plain.useInformalAnalysis();
+            diacritics.useInformalAnalysis();
+        }
+        mMorphology = plain.build();
+        mDiacriticsIgnoringMorphology = diacritics.build();
         try (InputStream is = TurkishEngine.class.getResourceAsStream("/lm-unigram.slm")) {
             mUnigramLm = SmoothLm.builder(is).build();
         }
@@ -171,10 +188,29 @@ public final class TurkishEngine {
         return true;
     }
 
+    /**
+     * Zemberek's lexicon also holds abbreviations (hk, tr, th) and thousands of names, many of
+     * them English words (Think, Yeah, Work) or ASCII spellings (Aslinda, Boyle). As a typed word
+     * they are almost never meant, and accepting them blocks corrections. So abbreviations never
+     * count, and names only when the name itself is common (Türkçe, İstanbul, Ali: then all its
+     * forms count, Türkçede, İstanbul'da). Rarer names the user types are learned by HeliBoard.
+     */
+    private boolean isOrdinaryWord(SingleAnalysis a) {
+        if (a.isUnknown() || a.isRuntime()) return false;
+        final SecondaryPos pos = a.getDictionaryItem().secondaryPos;
+        if (pos == SecondaryPos.Abbreviation) return false;
+        if (pos == SecondaryPos.ProperNoun)
+            return frequency(a.getDictionaryItem().lemma.toLowerCase(TR)) >= MIN_COMMON_NAME_FREQUENCY;
+        return true;
+    }
+
+    /** Türkçe -4.2, İstanbul -3.0, Ali -3.5 count; Boyle -5.6, Work -5.9, Aslinda -6.5 don't */
+    private static final double MIN_COMMON_NAME_FREQUENCY = -5.0;
+
     /** @param word lower case (Turkish rules) */
     public boolean isValid(String word) {
         for (SingleAnalysis a : mMorphology.analyze(word)) {
-            if (!a.isUnknown() && !a.isRuntime()) return true;
+            if (isOrdinaryWord(a)) return true;
         }
         return false;
     }
@@ -183,14 +219,26 @@ public final class TurkishEngine {
     private List<String> diacriticForms(String word) {
         final LinkedHashSet<String> forms = new LinkedHashSet<>();
         for (SingleAnalysis a : mDiacriticsIgnoringMorphology.analyze(word)) {
-            if (!a.isUnknown() && !a.isRuntime()) forms.add(a.surfaceForm().toLowerCase(TR));
+            if (isOrdinaryWord(a)) forms.add(a.surfaceForm().toLowerCase(TR));
         }
         return new ArrayList<>(forms);
     }
 
+    /** log10 of how common the word is in Zemberek's corpus; rare and unseen words get about -6.9 */
     private double frequency(String word) {
         final int index = mVocabulary.indexOf(word);
         return index >= 0 ? mUnigramLm.getUnigramProbability(index) : -10;
+    }
+
+    /** the winner of a frequency decision must be at least this common (about 1 in 300,000 words) ... */
+    private static final double MIN_DOMINANT_FREQUENCY = -5.5;
+    /** ... and at least 30 times as common as the alternative (kelimeler -5.3 vs kelimler -6.9) */
+    private static final double MIN_DOMINANCE = 1.5;
+
+    /** {@code a} is so much more common than {@code b} that a person would read it without doubt */
+    private boolean dominates(String a, String b) {
+        final double fa = frequency(a);
+        return fa >= MIN_DOMINANT_FREQUENCY && fa - frequency(b) >= MIN_DOMINANCE;
     }
 
     // ---- suggestions: instant part on the keyboard's thread, typo search in the background
@@ -238,7 +286,7 @@ public final class TurkishEngine {
                     () -> !word.equals(mLatestTypoRequest));
             if (full == null) return; // cancelled
             mCache.put(word, full);
-            Log.d(TAG, "typos for " + word + " ready in " + (System.nanoTime() - start) / 1_000_000
+            if (DebugFlags.DEBUG_ENABLED) Log.d(TAG, "typos for " + word + " ready in " + (System.nanoTime() - start) / 1_000_000
                     + " ms after " + mLastChecks + " checks");
             // Refreshing recomputes all languages' suggestions, so only do it when it matters:
             // a fix space would apply, or something to show where there was nothing.
@@ -268,24 +316,116 @@ public final class TurkishEngine {
         // A typo can also produce another valid word, so look for edits whenever there is room.
         if (needsTypoSearch(word, seen)) {
             final boolean typedIsUnknown = seen.isEmpty();
-            final TypoResult typos = typoSearch(word, 3 - seen.size(), deadlineNanos, cancelled);
+            final boolean typedIsValid = !result.isEmpty() && result.get(0).kind == Kind.TYPED_VALID;
+            // search all edits (it runs in the background): the auto-correct decision needs to
+            // know whether a more common word is a little further away
+            final TypoResult typos = typoSearch(word, Integer.MAX_VALUE, deadlineNanos, cancelled);
             if (typos == null) return null;
+            final boolean clear = typedIsUnknown && isClearTypo(word, typos); // may reorder typos.words
+            final String realWordFix = typedIsValid ? realWordFix(word, typos) : null;
+            if (realWordFix != null) {
+                // okur -> olur: the typed word is valid but a neighbouring key gives a far more common one
+                final Candidate fix = new Candidate(realWordFix, Kind.TYPO);
+                fix.autoCorrect = true;
+                fix.supersedesTyped = true;
+                result.clear();
+                seen.clear();
+                seen.add(word);
+                seen.add(realWordFix);
+                result.add(fix);
+            }
             for (String w : typos.words) {
                 if (seen.size() >= 3) break;
                 add(result, seen, w, Kind.TYPO);
             }
-            if (typedIsUnknown && isClearTypo(word, typos)) result.get(0).autoCorrect = true;
+            if (clear) result.get(0).autoCorrect = true;
         }
         return result.size() > 3 ? new ArrayList<>(result.subList(0, 3)) : result;
     }
 
     private void addInstant(String word, List<Candidate> result, LinkedHashSet<String> seen) {
-        if (isValid(word)) add(result, seen, word, Kind.TYPED_VALID);
         final List<String> forms = diacriticForms(word);
-        final String guess = Deasciifier.deasciify(word);
-        if (forms.contains(guess)) add(result, seen, guess, Kind.RESTORED_BEST);
+        final String restored = bestRestoredForm(word, forms);
+        final boolean typedIsValid = isValid(word);
+        // "simdi" is valid (sim+di, "it was wire"), but şimdi is what anyone means:
+        // a far more common Turkish-letter reading replaces the typed word
+        if (typedIsValid && restored != null && !restored.equals(word) && dominates(restored, word)) {
+            final Candidate c = new Candidate(restored, Kind.RESTORED_BEST);
+            c.supersedesTyped = true;
+            seen.add(restored);
+            seen.add(word); // keep the rare reading out of the suggestions, or it would block auto-correct
+            result.add(c);
+        } else {
+            if (typedIsValid) add(result, seen, word, Kind.TYPED_VALID);
+            if (restored != null) add(result, seen, restored, Kind.RESTORED_BEST);
+        }
         forms.sort(Comparator.comparingDouble(this::frequency).reversed());
         for (String f : forms) add(result, seen, f, Kind.RESTORED_OTHER);
+    }
+
+    /**
+     * The reading with Turkish letters restored that the user surely means: the deasciifier's
+     * guess if it is a valid word; otherwise the only valid reading, or one far more common than
+     * the rest (hizlica: hızlıca, which the deasciifier misses). Null if it isn't clear.
+     */
+    private String bestRestoredForm(String word, List<String> forms) {
+        final String guess = Deasciifier.deasciify(word);
+        if (forms.contains(guess)) return guess;
+        if (forms.isEmpty()) return null;
+        final List<String> byFrequency = new ArrayList<>(forms);
+        byFrequency.sort(Comparator.comparingDouble(this::frequency).reversed());
+        if (byFrequency.size() == 1 || dominates(byFrequency.get(0), byFrequency.get(1))) return byFrequency.get(0);
+        return null;
+    }
+
+    // ---- question particle: mi / mı / mu / mü follow the vowel of the word before
+
+    /**
+     * The question particle in the form vowel harmony asks for after {@code previousWord}
+     * (var mi: var mı, gelir mu: gelir mi), or null if {@code word} isn't one or is already right.
+     * Covers the inflected forms too (misin, mıydı, müsünüz).
+     * @param word lower case (Turkish rules)
+     */
+    public String harmonizedQuestionParticle(String word, CharSequence previousWord) {
+        if (previousWord == null || word.length() < 2 || word.charAt(0) != 'm') return null;
+        String previous = previousWord.toString().toLowerCase(TR);
+        if (Deasciifier.deasciify(previous).length() == previous.length() && isAscii(previous))
+            previous = Deasciifier.deasciify(previous); // "guzel mi": the ü of güzel decides
+        final char vowel = harmonyVowel(previous);
+        if (vowel == 0 || !isQuestionParticle(mDiacriticsIgnoringMorphology, word)) return null;
+        // the particle's forms only have the vowels i/ı/u/ü, all following the same harmony
+        final StringBuilder sb = new StringBuilder(word);
+        for (int i = 0; i < sb.length(); i++) {
+            if ("iıuü".indexOf(sb.charAt(i)) >= 0) sb.setCharAt(i, vowel);
+        }
+        final String form = sb.toString();
+        if (form.equals(word) || !isQuestionParticle(mMorphology, form)) return null;
+        return form;
+    }
+
+    private static boolean isQuestionParticle(TurkishMorphology morphology, String word) {
+        for (SingleAnalysis a : morphology.analyze(word)) {
+            if (!a.isUnknown() && a.getDictionaryItem().primaryPos == PrimaryPos.Question) return true;
+        }
+        return false;
+    }
+
+    /** the particle's vowel after a word whose last vowel is a/ı: ı, e/i: i, o/u: u, ö/ü: ü */
+    private static char harmonyVowel(String word) {
+        for (int i = word.length() - 1; i >= 0; i--) {
+            switch (word.charAt(i)) {
+                case 'a': case 'ı': return 'ı';
+                case 'e': case 'i': return 'i';
+                case 'o': case 'u': return 'u';
+                case 'ö': case 'ü': return 'ü';
+            }
+        }
+        return 0;
+    }
+
+    private static boolean isAscii(String s) {
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) > 127) return false;
+        return true;
     }
 
     private static boolean needsTypoSearch(String word, LinkedHashSet<String> seen) {
@@ -294,42 +434,118 @@ public final class TurkishEngine {
 
     /** a typo fix this cheap is one slip: neighbouring key, swapped keys, or a missed or extra key */
     private static final double MAX_CLEAR_TYPO_COST = 1.3;
+    private static final double NEIGHBOUR_KEY_COST = 1.0;
+    private static final double FIRST_LETTER_COST = 1.2;
+    /** the dearest edit: a key far from the intended one */
+    private static final double MAX_TYPO_COST = 1.6;
+    /** 0.15: 10 times as common makes up for a slip 0.15 dearer */
+    private static final double FREQUENCY_WEIGHT_IN_RANKING = 0.15;
     /** from this length, one slip in an unknown word is almost surely a typo */
     private static final int MIN_CLEAR_TYPO_LENGTH = 7;
     /** shorter words need proof: letters that can't occur together in Turkish (guxel) */
     private static final int MIN_SHORT_CLEAR_TYPO_LENGTH = 4;
 
     /**
-     * Safe to replace the typed (unknown) word on space: exactly one valid word is one slip away,
-     * and the typed word is surely a typo, because it is long, or because it contains a letter
-     * sequence that occurs in no Turkish word. Only called when the typed word is neither valid
-     * nor valid with Turkish letters restored.
+     * Safe to replace the typed (unknown) word on space: the typed word is surely a typo, because
+     * it is long, or because it contains a letter sequence that occurs in no Turkish word; and
+     * one valid word one slip away is the clear answer, because it is the only one, or because
+     * it is far more common than the others (messela: mesela, not messel). That word is moved
+     * to the front. Only called when the typed word is neither valid nor valid with Turkish
+     * letters restored.
      */
     private boolean isClearTypo(String word, TypoResult typos) {
         if (word.length() < MIN_SHORT_CLEAR_TYPO_LENGTH || typos.words.isEmpty()) return false;
-        if (word.length() < MIN_CLEAR_TYPO_LENGTH && isPlausible(word)) return false;
-        if (typos.complete < MAX_CLEAR_TYPO_COST) return false; // didn't check all one-slip edits
-        int oneSlip = 0;
+        if (typos.complete < MAX_TYPO_COST) return false; // didn't check every edit
+        final List<String> oneSlip = new ArrayList<>();
         for (String w : typos.words) {
-            if (typos.cost.get(w) <= MAX_CLEAR_TYPO_COST) oneSlip++;
+            if (typos.cost.get(w) <= MAX_CLEAR_TYPO_COST) oneSlip.add(w);
         }
-        return oneSlip == 1;
+        if (oneSlip.isEmpty()) return false;
+        oneSlip.sort(Comparator.comparingDouble(this::frequency).reversed());
+        final String best = oneSlip.get(0);
+        final double bestFrequency = frequency(best);
+        // one answer, or one far more common than the other one-slip answers (messela: mesela)
+        if (oneSlip.size() > 1 && !dominates(best, oneSlip.get(1))) return false;
+        // no clearly more common word a bit further away (acwp: not the rare acep when açıp is there)
+        for (String w : typos.words) {
+            if (!w.equals(best) && frequency(w) > bestFrequency + 0.5) return false;
+        }
+        // a rare answer is only trusted for long words (the rare long forms Zemberek is for);
+        // shorter typos rarely mean a rare word (istoyr: not istor)
+        if (word.length() < MIN_RARE_TARGET_LENGTH && bestFrequency < MIN_DOMINANT_FREQUENCY) return false;
+        // short words need proof they are typos: letters impossible in Turkish (guxel), or a
+        // common answer (gobi: gibi, oyke: öyle)
+        if (word.length() < MIN_CLEAR_TYPO_LENGTH && isPlausible(word)
+                && bestFrequency < MIN_COMMON_SHORT_TARGET_FREQUENCY) return false;
+        typos.words.remove(best);
+        typos.words.add(0, best);
+        return true;
+    }
+
+    /** below this length, an auto-correct target must be reasonably common */
+    private static final int MIN_RARE_TARGET_LENGTH = 9;
+    /** a short plausible-looking typo is fixed only to a common word (gibi -2.4, öyle -3.7, zaman -3.0) */
+    private static final double MIN_COMMON_SHORT_TARGET_FREQUENCY = -4.5;
+
+    /** fixing a valid word is risky, so only for very common targets: olur -3.5, önce -2.9 */
+    private static final double MIN_REAL_WORD_FIX_FREQUENCY = -3.6;
+    /** ... at least 20 times as common as the typed word (olur vs okur -4.9: 24 times) */
+    private static final double MIN_REAL_WORD_FIX_DOMINANCE = 1.3;
+    private static final int MAX_REAL_WORD_FIX_LENGTH = 6;
+    /** ... and at least 8 times as common as any other neighbouring-key word */
+    private static final double MIN_REAL_WORD_FIX_GAP = 0.9;
+
+    /**
+     * A typed word that is valid, but surely a slip of a neighbouring key for a very common word
+     * (okur: olur, ince: önce). Only short words, one neighbouring key, very common targets.
+     */
+    private String realWordFix(String word, TypoResult typos) {
+        if (word.length() < 3 || word.length() > MAX_REAL_WORD_FIX_LENGTH || typos.complete < MAX_TYPO_COST)
+            return null;
+        // one neighbouring key, not the first letter (ilan would become olan)
+        final List<String> near = new ArrayList<>();
+        for (String w : typos.words) {
+            if (typos.cost.get(w) <= NEIGHBOUR_KEY_COST) near.add(w);
+        }
+        if (near.isEmpty()) return null;
+        near.sort(Comparator.comparingDouble(this::frequency).reversed());
+        final String best = near.get(0);
+        final double f = frequency(best);
+        if (f < MIN_REAL_WORD_FIX_FREQUENCY || f - frequency(word) < MIN_REAL_WORD_FIX_DOMINANCE) return null;
+        // and clearly the one meant: okur is olur (-3.5), not ömür (-4.5); but ever could be
+        // eğer (-3.6) or evet (-4.0), so leave that
+        if (near.size() > 1 && f - frequency(near.get(1)) < MIN_REAL_WORD_FIX_GAP) return null;
+        return best;
     }
 
     private static void add(List<Candidate> out, LinkedHashSet<String> seen, String word, Kind kind) {
         if (seen.add(word)) out.add(new Candidate(word, kind));
     }
 
-    // Neighbouring letter keys on QWERTY (the user's layout has no Turkish letter keys).
+    // Neighbouring letter keys on the phone's QWERTY layout (no Turkish letter keys), from key
+    // centres measured on the user's screen, in key widths: the 2nd row starts half a key in,
+    // the 3rd (after shift) a full key further; rows are 1.48 key widths apart. Keys touching
+    // diagonally (j: u, i above, n below) are 1.56 apart; a and z, 1.78, aren't neighbours.
     private static final Map<Character, String> NEAR = new HashMap<>();
     static {
-        final String[][] pairs = {
-                {"q", "wa"}, {"w", "qes"}, {"e", "wrd"}, {"r", "etf"}, {"t", "ryg"}, {"y", "tuh"},
-                {"u", "yij"}, {"i", "uok"}, {"o", "ipl"}, {"p", "o"}, {"a", "qsz"}, {"s", "adwz"},
-                {"d", "sfe"}, {"f", "dgr"}, {"g", "fht"}, {"h", "gjy"}, {"j", "hku"}, {"k", "jli"},
-                {"l", "ko"}, {"z", "xas"}, {"x", "zc"}, {"c", "xv"}, {"v", "cb"}, {"b", "vn"},
-                {"n", "bm"}, {"m", "n"}};
-        for (String[] p : pairs) NEAR.put(p[0].charAt(0), p[1]);
+        final String[] rows = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+        final double[] rowStart = {0.5, 1.0, 2.0};
+        final double rowHeight = 1.48;
+        final double maxDistance = 1.6;
+        for (int r1 = 0; r1 < rows.length; r1++) {
+            for (int i1 = 0; i1 < rows[r1].length(); i1++) {
+                final StringBuilder near = new StringBuilder();
+                for (int r2 = 0; r2 < rows.length; r2++) {
+                    for (int i2 = 0; i2 < rows[r2].length(); i2++) {
+                        if (r1 == r2 && i1 == i2) continue;
+                        final double dx = (rowStart[r2] + i2) - (rowStart[r1] + i1);
+                        final double dy = (r2 - r1) * rowHeight;
+                        if (Math.sqrt(dx * dx + dy * dy) <= maxDistance) near.append(rows[r2].charAt(i2));
+                    }
+                }
+                NEAR.put(rows[r1].charAt(i1), near.toString());
+            }
+        }
     }
     private static final String LETTERS = "abcdefghijklmnoprstuvyz";
     /** grammar checks done by the last typo search, for the log */
@@ -352,14 +568,17 @@ public final class TurkishEngine {
     /** @return null if {@code cancelled} became true */
     private TypoResult typoSearch(String w, int wanted, long deadlineNanos, BooleanSupplier cancelled) {
         final HashMap<String, Double> cost = new HashMap<>();
-        for (int i = 1; i <= w.length(); i++) { // keep the first letter: it's rarely mistyped
+        // The first letter is rarely wrong, so only a neighbouring key there, a bit dearer (ilarak: olarak)
+        final String firstNear = NEAR.containsKey(w.charAt(0)) ? NEAR.get(w.charAt(0)) : "";
+        for (char r : firstNear.toCharArray()) cost.merge(r + w.substring(1), FIRST_LETTER_COST, Math::min);
+        for (int i = 1; i <= w.length(); i++) {
             for (char r : LETTERS.toCharArray()) // missed key: any letter can be skipped
                 cost.merge(w.substring(0, i) + r + w.substring(i), 1.3, Math::min);
             if (i == w.length()) break;
             final char c = w.charAt(i);
             final String near = NEAR.containsKey(c) ? NEAR.get(c) : "";
             for (char r : LETTERS.toCharArray()) {
-                if (r != c) cost.merge(w.substring(0, i) + r + w.substring(i + 1), near.indexOf(r) >= 0 ? 1.0 : 1.6, Math::min);
+                if (r != c) cost.merge(w.substring(0, i) + r + w.substring(i + 1), near.indexOf(r) >= 0 ? NEIGHBOUR_KEY_COST : MAX_TYPO_COST, Math::min);
             }
             cost.merge(w.substring(0, i) + w.substring(i + 1), 1.3, Math::min); // extra key
             if (i + 1 < w.length()) // swapped keys
@@ -384,7 +603,7 @@ public final class TurkishEngine {
             }
             if (cancelled.getAsBoolean()) return null;
             if (System.nanoTime() > deadlineNanos) {
-                Log.d(TAG, "typo search for " + w + " stopped at cost " + level + " after " + mLastChecks + " checks");
+                if (DebugFlags.DEBUG_ENABLED) Log.d(TAG, "typo search for " + w + " stopped at cost " + level + " after " + mLastChecks + " checks");
                 result.complete = Math.nextDown(level);
                 break;
             }
@@ -403,8 +622,9 @@ public final class TurkishEngine {
                 score.merge(f, c, Math::min);
             }
         }
-        found.sort(Comparator.<String>comparingDouble(score::get)
-                .thenComparing(Comparator.comparingDouble(this::frequency).reversed()));
+        // rank by how big the slip is and how common the word is: a common word one key further
+        // away comes before a rare one (ince: önce before imce)
+        found.sort(Comparator.comparingDouble(f -> score.get(f) - FREQUENCY_WEIGHT_IN_RANKING * frequency(f)));
         return result;
     }
 }

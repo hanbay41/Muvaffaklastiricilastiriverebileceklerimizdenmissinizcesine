@@ -1,3 +1,36 @@
+# HeliBoard TR
+
+**A HeliBoard fork with much better Turkish autocorrect.** It understands Turkish word structure through [Zemberek-NLP](https://github.com/ahmetaa/zemberek-nlp)'s morphology instead of relying on a word list alone, so it copes with long suffixed words, missing Turkish letters and sloppy typing.
+
+- **Missing Turkish letters are restored**, also in long, rare forms: `cok guzel` → *çok güzel*, `gorusebileceklerimizden` → *görüşebileceklerimizden*, `simdi` → *şimdi*
+- **Typos inside long words are fixed**: `yapamayacaklsrmis` → *yapamayacaklarmış*, `kelimelr` → *kelimeler*. Only clear cases are fixed automatically; otherwise you get a suggestion.
+- **Any valid suffix chain counts as a word**, so correct long forms are never "corrected" or split in two
+- **Informal forms are left alone**: *yapıcam*, *gelicem*, *biliyom*
+- **mi / mı / mu / mü** follow the vowel of the word before: `var mi` → *var mı*
+- **Turkish without the special-letter keys**: Turkish uses a plain QWERTY layout by default (long-press for ç ş ğ ı ö ü), and the autocorrect fills them in
+- Typing English and Turkish? Add English to the Türkçe keyboard (*Çok dilli yazma*): English words are left to English, and Turkish corrections step back while you write English.
+
+Like HeliBoard, it has no internet permission: everything runs on the phone.
+
+### Install
+Download the APK from [Releases](../../releases), install it, open **HeliBoard TR** and follow its setup. Then in *Diller ve Düzenler* add **Türkçe**, and optionally **English** under *Çok dilli yazma*. It installs next to the original HeliBoard. The APK is for 64-bit ARM phones (practically all current phones). The first second or two after the keyboard starts, Turkish corrections are still loading.
+
+### How it works
+`app/src/main/java/helium314/keyboard/latin/turkish/TurkishEngine.java` wraps Zemberek: validity, Turkish-letter restoration (deasciifier plus a diacritics-ignoring analyser) and a keyboard-aware typo search (neighbouring keys from the QWERTY geometry, swapped, missed and extra keys; filtered by 4-letter sequences seen in Turkish, ranked by corpus frequency) that runs in the background. `dictionary/TurkishMorphDictionary.java` adds its results to HeliBoard's Turkish main dictionary and decides what may auto-correct.
+
+### Build
+As HeliBoard (`./gradlew assembleRelease`). Notes:
+- The C++ part (ndk-build) fails if the project path contains spaces.
+- `app/libs/zemberek-android.jar` is Zemberek-NLP (commit 037202c) with one patch, built by `tools/zemberek/build-zemberek-jar.sh`.
+- A signed release needs a `keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) given with `-PkeystoreProperties=<file>`; without it the release APK is unsigned.
+
+### Licence
+HeliBoard TR is licensed under GPL-3.0, like HeliBoard. It bundles Zemberek-NLP (© Ahmet A. Akın, Mehmet D. Akın), licensed under Apache-2.0: see `tools/zemberek/LICENSE-zemberek.txt`. Changes to Zemberek are in `tools/zemberek/android-analysiscache.patch`. `turkish-ascii-4grams.txt` is derived from Zemberek's word list.
+
+All credit for the keyboard itself goes to HeliBoard and its contributors. The original README follows.
+
+---
+
 # HeliBoard
 HeliBoard is a privacy-conscious and customizable open-source keyboard, based on AOSP / OpenBoard.
 Does not use internet permission, and thus is 100% offline.

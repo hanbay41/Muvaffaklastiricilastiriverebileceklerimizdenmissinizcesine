@@ -1,3 +1,4 @@
+import java.util.Properties
 import com.android.build.api.variant.ApplicationVariant
 
 plugins {
@@ -17,9 +18,28 @@ android {
         versionName = "4.3-beta1"
         ndk {
             abiFilters.clear()
-            abiFilters.addAll(listOf("arm64-v8a")) // Poco X8 Pro Max only; faster builds
+            abiFilters.addAll(listOf("arm64-v8a")) // HeliBoard TR: practically all current phones; faster builds
         }
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+
+    // HeliBoard TR: release signing key, kept outside the repository. Point to it with
+    // -PkeystoreProperties=<file> or a keystore.properties file next to this repository;
+    // without it the release APK is built unsigned.
+    val keystoreProperties = Properties().apply {
+        val file = rootProject.file(
+            (project.findProperty("keystoreProperties") as String?) ?: "../signing/keystore.properties")
+        if (file.isFile) file.inputStream().use { load(it) }
+    }
+    signingConfigs {
+        if (keystoreProperties.containsKey("storeFile")) {
+            create("release") {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -28,6 +48,8 @@ android {
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
+            versionNameSuffix = "-tr1"
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
         create("nouserlib") { // same as release, but does not allow the user to provide a library
             isMinifyEnabled = true
@@ -40,6 +62,9 @@ android {
             // and for better performance in case users want to install a debug APK
             isMinifyEnabled = true
             isJniDebuggable = false
+            // personal build: not debuggable, so Android runs it at full speed; keeps the
+            // .debug app ID and debug signing key, so it installs over the daily version
+            isDebuggable = false
             applicationIdSuffix = ".debug"
         }
         create("runTests") { // build variant for running tests on CI that skips tests known to fail

@@ -16,6 +16,7 @@ import helium314.keyboard.latin.makedict.WordProperty;
 import helium314.keyboard.latin.settings.SettingsValuesForSuggestion;
 import helium314.keyboard.latin.turkish.TurkishEngine;
 import helium314.keyboard.latin.turkish.TurkishEngine.Candidate;
+import helium314.keyboard.latin.define.DebugFlags;
 import helium314.keyboard.latin.utils.Log;
 
 /*
@@ -42,6 +43,15 @@ public class TurkishMorphDictionary extends Dictionary {
      * 0.85 to one at confidence 1 (e.g. at the start), 0.925-1 to the current language.
      */
     private static final float TURKISH_NOT_CURRENT_WEIGHT = 0.75f;
+    /**
+     * At 1 Turkish is clearly the language being typed (or the only one). Below, e.g. at the
+     * start of a message, HeliBoard hasn't decided yet: then Turkish candidates are scored like
+     * stock ones, so an English correction (realy: really) can still win, and typos aren't
+     * auto-corrected into Turkish.
+     */
+    private static final float TURKISH_CLEARLY_CURRENT_WEIGHT = 0.999f;
+    private static final int SCORE_UNDECIDED = 1_000_000;
+    private static final int SCORE_UNDECIDED_TYPO = 900_000;
 
     /**
      * Main dictionaries of the other enabled languages (e.g. English), registered by
@@ -89,16 +99,25 @@ public class TurkishMorphDictionary extends Dictionary {
         // (0.7 after words that aren't Turkish). Then stay in the background: no typo guesses,
         // no auto-correct, only restored Turkish letters at a score other languages can beat.
         final boolean turkishIsCurrent = weightForLocale > TURKISH_NOT_CURRENT_WEIGHT;
-        final List<Candidate> candidates = turkishIsCurrent ? engine.suggest(word) : engine.suggestInstant(word);
+        List<Candidate> candidates = turkishIsCurrent ? engine.suggest(word) : engine.suggestInstant(word);
+        // mi / mı / mu / mü after the previous word's vowel (var mi: var mı)
+        final String particle = turkishIsCurrent
+                ? engine.harmonizedQuestionParticle(word, ngramContext.getNthPrevWord(1)) : null;
+        if (particle != null) {
+            final Candidate c = new Candidate(particle, TurkishEngine.Kind.RESTORED_BEST);
+            c.supersedesTyped = true;
+            candidates = Collections.singletonList(c);
+        }
         if (candidates.isEmpty()) return stock;
-        // e.g. "question" or "playing": keep English words as typed
-        final boolean inOtherLanguage = isWordInOtherLanguage(typed) || isWordInOtherLanguage(word);
+        // e.g. "question" or "playing": keep English words as typed (not the particle: "mi" is
+        // in the English list too, but after a Turkish word it is surely Turkish)
+        final boolean inOtherLanguage = particle == null
+                && (isWordInOtherLanguage(typed) || isWordInOtherLanguage(word));
         final boolean mayAutoCorrect = turkishIsCurrent && !inOtherLanguage;
-        final StringBuilder sb = new StringBuilder();
-        for (Candidate c : candidates) sb.append(c.word).append('/').append(c.kind).append(c.autoCorrect ? "/AUTO " : " ");
-        Log.d(TAG, typed + " -> " + sb + (turkishIsCurrent ? "" : "(not current language) ")
-                + (inOtherLanguage ? "(other language, no auto) " : "")
-                + "in " + (System.nanoTime() - start) / 1_000_000 + " ms");
+        final boolean clearlyCurrent = weightForLocale >= TURKISH_CLEARLY_CURRENT_WEIGHT;
+        // typed words are logged only in HeliBoard's debug mode (off by default): it is what you type
+        if (DebugFlags.DEBUG_ENABLED)
+            logCandidates(typed, candidates, weightForLocale, turkishIsCurrent, inOtherLanguage, start);
         if (!turkishIsCurrent) return withRestoredOnly(candidates, stock, weightForLocale);
 
         final ArrayList<SuggestedWordInfo> result = new ArrayList<>();
@@ -111,21 +130,25 @@ public class TurkishMorphDictionary extends Dictionary {
                 case TYPED_VALID:
                     // an English word (valid in Turkish too, per Zemberek) is English's to judge
                     if (inOtherLanguage) continue;
-                    score = SCORE_TYPED_VALID;
+                    score = clearlyCurrent ? SCORE_TYPED_VALID : SCORE_UNDECIDED;
                     kindAndFlags |= SuggestedWordInfo.KIND_FLAG_EXACT_MATCH;
                     break;
                 case RESTORED_BEST:
-                    score = SCORE_RESTORED_BEST;
+                    score = clearlyCurrent ? SCORE_RESTORED_BEST : SCORE_UNDECIDED;
                     if (mayAutoCorrect) kindAndFlags |= SuggestedWordInfo.KIND_FLAG_APPROPRIATE_FOR_AUTO_CORRECTION;
                     break;
                 case RESTORED_OTHER:
-                    score = SCORE_RESTORED_OTHER;
+                    score = clearlyCurrent ? SCORE_RESTORED_OTHER : SCORE_UNDECIDED_TYPO;
                     break;
                 default:
-                    score = SCORE_TYPO;
-                    if (c.autoCorrect && mayAutoCorrect) kindAndFlags |= SuggestedWordInfo.KIND_FLAG_APPROPRIATE_FOR_AUTO_CORRECTION;
+                    score = clearlyCurrent ? SCORE_TYPO : SCORE_UNDECIDED_TYPO;
+                    if (c.autoCorrect && mayAutoCorrect && clearlyCurrent)
+                        kindAndFlags |= SuggestedWordInfo.KIND_FLAG_APPROPRIATE_FOR_AUTO_CORRECTION;
                     break;
             }
+            // the typed word must not stay among the suggestions (e.g. from the stock list),
+            // or HeliBoard takes it as valid and won't auto-correct (simdi, okur, mi)
+            if (c.supersedesTyped) seen.add(word);
             // keep the engine's order among equal kinds, and respect the language weight
             // when typing in more than one language
             final int weighted = (int) ((score - 1000 * rank++) * weightForLocale);
@@ -137,6 +160,17 @@ public class TurkishMorphDictionary extends Dictionary {
             if (!seen.contains(info.mWord.toLowerCase(TurkishEngine.TR))) result.add(info);
         }
         return result;
+    }
+
+    private static void logCandidates(String typed, List<Candidate> candidates, float weightForLocale,
+            boolean turkishIsCurrent, boolean inOtherLanguage, long startNanos) {
+        final StringBuilder sb = new StringBuilder();
+        for (Candidate c : candidates) sb.append(c.word).append('/').append(c.kind)
+                .append(c.autoCorrect ? "/AUTO" : "").append(c.supersedesTyped ? "/SUPERSEDES " : " ");
+        Log.d(TAG, typed + " -> " + sb + "weight " + weightForLocale + " "
+                + (turkishIsCurrent ? "" : "(not current language) ")
+                + (inOtherLanguage ? "(other language, no auto) " : "")
+                + "in " + (System.nanoTime() - startNanos) / 1_000_000 + " ms");
     }
 
     /** Turkish not current: only the best restored-letter reading, plain suggestion, ranked like a stock word. */
