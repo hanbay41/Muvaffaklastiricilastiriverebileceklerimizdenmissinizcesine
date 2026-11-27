@@ -48,7 +48,7 @@ android {
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
-            versionNameSuffix = "-tr1"
+            versionNameSuffix = "-tr2"
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }
         create("nouserlib") { // same as release, but does not allow the user to provide a library
